@@ -72,65 +72,6 @@ MIN_STEAL = 1024 * 1024  # أصغر جزء يستحق أن يُقسم لاتصا
 UI = {"ready": False, "window": None}  # حالة النافذة: يُستخدم في /ping و /show
 
 
-class GuiWorker:
-    """كل عمليات النوافذ الثانوية (الإشعار ونافذة معلومات الملف): إنشاء وإغلاق ورفع، تمر من خيط واحد بالترتيب.
-    سبب التجمّد السابق: عدة خيوط (المؤقتات، خيط الواجهة، خيط الحفظ) كانت تنشئ وتهدم نوافذ WebView2
-    في الوقت نفسه، وأحياناً تهدم نافذة قبل أن يكتمل إنشاؤها، فيتوقف خيط الواجهة إلى الأبد."""
-
-    def __init__(self):
-        self.q = queue.Queue()
-        self.stopped = False
-        self.sync = False          # للاختبارات: تنفيذ فوري في الخيط نفسه
-        self._thread = None
-        self._lock = threading.Lock()
-
-    def _ensure(self):
-        with self._lock:
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._loop, daemon=True, name="pydm-gui")
-                self._thread.start()
-
-    def call(self, fn, *args):
-        if self.stopped:
-            return
-        if self.sync:
-            try:
-                fn(*args)
-            except Exception:
-                log_error("gui")
-            return
-        self._ensure()
-        self.q.put((fn, args))
-
-    def later(self, delay, fn, *args):
-        if self.sync:
-            return self.call(fn, *args) if delay <= 0 else None
-        t = threading.Timer(delay, self.call, args=(fn,) + args)
-        t.daemon = True
-        t.start()
-
-    def _loop(self):
-        while True:
-            fn, args = self.q.get()
-            if self.stopped:
-                continue
-            try:
-                fn(*args)
-            except Exception:
-                log_error("gui")
-
-
-GUI = GuiWorker()
-
-
-def wait_shown(w, timeout=10):
-    """لا نهدم نافذة WebView2 ولا نغيّر محتواها قبل أن يكتمل ظهورها: هذا يجمّد البرنامج."""
-    try:
-        return w.events.shown.wait(timeout)
-    except Exception:
-        return True
-
-
 # ----------------------------------------------------------------- أدوات
 def load_json(path, default):
     try:
@@ -1147,6 +1088,36 @@ class YtdlpDownload(Download):
                 pass
         return self.work
 
+    PARTIAL = re.compile(r"\.(part|ytdl|temp|tmp|part-Frag\d+)$|\.f\d+\.\w+$|\.part-", re.I)
+
+    def _find_output(self):
+        """الملف النهائي في مجلد العمل إن لم نعرف اسمه من مخرجات yt-dlp: أكبر ملف مكتمل."""
+        try:
+            files = [os.path.join(self.work, n) for n in os.listdir(self.work)]
+        except Exception:
+            return ""
+        files = [f for f in files if os.path.isfile(f) and not self.PARTIAL.search(os.path.basename(f))]
+        return max(files, key=os.path.getsize) if files else ""
+
+    def recover(self):
+        """تحميل فشل بـ"لم يُنشأ الملف" بينما الملف كامل في مجلد العمل: نكمله دون إعادة التحميل."""
+        if self.status != "error" or not self.work or not os.path.isdir(self.work):
+            return False
+        found = self._find_output()
+        if not found:
+            return False
+        try:
+            self.path = found
+            self._finish_file()
+            self.total = self.bytes_done = os.path.getsize(self.path)
+            self.error = ""
+            self.status = "done"
+            trace(f"recovered {self.name}")
+            return True
+        except Exception:
+            log_error("recover")
+            return False
+
     def _finish_file(self):
         """ينقل الملف من مجلد العمل إلى مجلد التحميل؛ إن وُجد ملف بالاسم نفسه يصير "الاسم 1"."""
         final = unique_path(os.path.join(self.folder, os.path.basename(self.path)))
@@ -1164,7 +1135,9 @@ class YtdlpDownload(Download):
         stem = safe_name(self.force_name).replace("%", "%%") if self.force_name else "%(title).150B"
         tpl = os.path.join(self._workdir().replace("%", "%%"),
                            self.prefix.replace("%", "%%") + stem + ".%(ext)s")
-        cmd = exe + ["--no-playlist", "--newline", "--no-colors", "--progress",
+        # --encoding utf-8: وإلا يكتب yt-dlp المخرجات بترميز ويندوز ويحذف الحروف العربية من مسار الملف،
+        # فيصير "عنوان.mp4" إلى ".mp4" ولا نجد الملف بعد اكتمال التحميل ("لم يُنشأ الملف")
+        cmd = exe + ["--encoding", "utf-8", "--no-playlist", "--newline", "--no-colors", "--progress",
                      "--progress-template", self.TEMPLATE,
                      "--print", "after_move:PYDMFILE %(filepath)s", "-o", tpl]
         # لا نمرر وكيل المتصفح ولا الكوكيز: yt-dlp يختار عملاء يوتيوب المناسبين بنفسه،
@@ -1246,7 +1219,11 @@ class YtdlpDownload(Download):
                     err = "يوتيوب طلب تسجيل الدخول للتحقق. جرّب لاحقاً أو من شبكة أخرى. (" + err[:60] + ")"
                 raise IOError(err)
             if not (self.path and os.path.isfile(self.path)):
-                raise IOError("لم يُنشأ الملف")
+                found = self._find_output()
+                trace(f"yt-dlp path {self.path!r} missing; found in work folder: {found!r}")
+                if not found:
+                    raise IOError("لم يُنشأ الملف")
+                self.path = found
             if self.media == "video" and self.compat and self._is_meta():
                 self._to_h264(ev)
                 if self.cancelled:
@@ -1573,7 +1550,9 @@ class Manager:
         for d in load_json(LIST_FILE, []):
             try:
                 cls = {"stream": StreamDownload, "ytdlp": YtdlpDownload}.get(d.get("kind"), Download)
-                self._insert(cls.from_dict(d))
+                o = self._insert(cls.from_dict(d))
+                if isinstance(o, YtdlpDownload):
+                    o.recover()          # ملفات اكتملت لكن ظهرت "لم يُنشأ الملف" في نسخة سابقة
             except Exception:
                 pass
 
@@ -1643,8 +1622,6 @@ class Manager:
              "name": name, "ext": ext, "total": 0, "category": cat, "folder": self.category_folder(cat),
              "probing": kind == "file"}
         self.pending[p["id"]] = p
-        if kind == "file":
-            threading.Thread(target=self._probe_pending, args=(p,), daemon=True).start()
         try:
             self.info_ui.open(p)
         except Exception:
@@ -1652,20 +1629,6 @@ class Manager:
             self.pending.pop(p["id"], None)
             return self.add(url, headers, meta)
         return None
-
-    def _probe_pending(self, p):
-        try:
-            d = Download(p["url"], p["folder"], p["headers"], 1)
-            d._probe()
-            p["total"] = d.total
-            if d.name and d.name != p["name"]:
-                p["name"] = d.name
-                cat = category_for_name(d.name)
-                if cat != p["category"] and not p.get("user_cat"):
-                    p["category"], p["folder"] = cat, self.category_folder(cat)
-        except Exception as e:
-            p["error"] = str(e)[:120]
-        p["probing"] = False
 
     def resolve(self, pid, action, name="", folder="", never=False):
         """نتيجة نافذة معلومات الملف: start | later | cancel."""
@@ -1775,7 +1738,6 @@ class Manager:
         self._was_active = active
 
     def close_windows(self):
-        GUI.stopped = True
         n, self.notifier = self.notifier, None
         if n:
             n.destroy_now()
@@ -2091,10 +2053,10 @@ def force_topmost(win, x=None, y=None):
         hwnd = u32.FindWindowW(None, TOAST_TITLE)
         if not hwnd:
             return False
-        SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x1, 0x2, 0x10, 0x40
-        flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | (SWP_NOMOVE if x is None else 0)
+        SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SWP_ASYNC = 0x1, 0x2, 0x10, 0x40, 0x4000
+        flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNC | (SWP_NOMOVE if x is None else 0)
         trace(f"topmost hwnd={hwnd}")
-        u32.ShowWindow(hwnd, 4)                                   # SW_SHOWNOACTIVATE
+        u32.ShowWindowAsync(hwnd, 4)                              # SW_SHOWNOACTIVATE
         u32.SetWindowPos(hwnd, -1, int(x or 0), int(y or 0), 0, 0, flags)   # HWND_TOPMOST
         return True
     except Exception:
@@ -2117,118 +2079,6 @@ def work_area():
     return None
 
 
-class ToastApi:
-    def __init__(self, notifier):
-        self._n = notifier
-
-    def act(self, action, path=""):
-        if action == "open" and path:
-            open_path(path)
-        elif action == "folder" and path:
-            reveal_path(path)
-        elif action == "show":
-            show_window()
-        self._n.close()
-        return True
-
-    def close(self):
-        self._n.close()
-        return True
-
-
-class Notifier:
-    """نافذة إشعار صغيرة أسفل يمين الشاشة (مثل IDM)، لا تأخذ التركيز ولا تظهر في شريط المهام."""
-
-    def __init__(self):
-        self.win = None
-        self.gen = 0           # رقم آخر إشعار: مؤقت الإغلاق لا يغلق إشعاراً أحدث منه
-        self.api = ToastApi(self)
-        try:
-            with open(resource("ui", "toast.html"), encoding="utf-8") as f:
-                self.template = f.read()
-        except Exception:
-            self.template = ""
-
-    def _pos(self):
-        import webview
-        try:
-            sc = webview.screens[0]
-            return sc.width - TOAST_W - 16, sc.height - TOAST_H - 64
-        except Exception:
-            return None, None
-
-    def _raise(self, w):
-        # نكرر الرفع قليلاً: بعض النوافذ (ملء الشاشة، المتصفح) تعود فوق الإشعار عند ظهوره
-        for delay in (0, 0.3, 1.0):
-            GUI.later(delay, lambda: self.win is w and force_topmost(w))
-
-    def close(self):
-        """من أي خيط: الإغلاق الفعلي في خيط النوافذ."""
-        GUI.call(self._close)
-
-    def _close(self, gen=None):
-        if gen is not None and gen != self.gen:
-            return                       # جاء إشعار أحدث: مؤقت القديم لا يغلقه
-        w, self.win = self.win, None
-        if w is None:
-            return
-        wait_shown(w)
-        try:
-            w.destroy()
-        except Exception:
-            pass
-
-    def destroy_now(self):
-        """عند إغلاق البرنامج (من أي خيط عدا خيط الواجهة)."""
-        w, self.win = self.win, None
-        if w is not None:
-            try:
-                w.destroy()
-            except Exception:
-                pass
-
-    def show(self, event, row):
-        if not self.template:
-            return
-        data = {"event": event, "name": row["name"], "path": row.get("path") or "",
-                "error": row.get("error") or "", "size": row.get("total") or 0,
-                "source": row.get("source") or ""}
-        html = self.template.replace("/*__DATA__*/null", json.dumps(data, ensure_ascii=False))
-        GUI.call(self._show, event, html)
-
-    def _show(self, event, html):
-        import webview
-        self.gen += 1
-        gen = self.gen
-        w = self.win
-        if w is not None:
-            # إشعار واحد في كل مرة: نغيّر محتوى النافذة الموجودة بدل هدمها وإنشاء أخرى
-            wait_shown(w)
-            try:
-                w.load_html(html)
-                trace(f"toast {event} reused")
-                self._raise(w)
-            except Exception:
-                log_error("toast reuse")
-                self._close()
-                w = None
-        if w is None:
-            x, y = self._pos()
-            trace(f"toast {event} at {x},{y}")
-            w = webview.create_window(
-                TOAST_TITLE, html=html, js_api=self.api, width=TOAST_W, height=TOAST_H, x=x, y=y,
-                resizable=False, frameless=True, on_top=True, focus=False, shadow=True,
-                background_color="#03154A")
-            self.win = w
-            trace("toast window created")
-            try:
-                w.events.shown += lambda: (trace("toast shown"), self._raise(w))
-                w.events.closed += lambda: setattr(self, "win", None) if self.win is w else None
-            except Exception:
-                log_error("toast events")
-        GUI.later(8 if event == "start" else 15, self._close, gen)
-
-
 INFO_TITLE = "PyDM - معلومات الملف"
 CATEGORY_LABELS = [("other", "عام"), ("video", "فيديو"), ("audio", "موسيقى"), ("archive", "ملفات مضغوطة"),
                    ("app", "برامج"), ("doc", "مستندات"), ("image", "صور")]
@@ -2244,8 +2094,8 @@ def bring_to_front(win, title):
         hwnd = u32.FindWindowW(None, title)      # لا نلمس win.native من خارج خيط الواجهة
         if not hwnd:
             return False
-        u32.ShowWindow(hwnd, 5)
-        u32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x40)      # فوق الجميع
+        u32.ShowWindowAsync(hwnd, 5)
+        u32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x40 | 0x4000)      # فوق الجميع، دون انتظار
         u32.SetForegroundWindow(hwnd)
         return True
     except Exception:
@@ -2253,109 +2103,243 @@ def bring_to_front(win, title):
         return False
 
 
-class InfoApi:
-    def __init__(self, ui, p):
-        self._ui, self._p = ui, p
 
-    def get(self):
-        p = self._p
-        return {"name": p["name"], "ext": p["ext"], "total": p["total"], "category": p["category"],
-                "folder": p["folder"], "probing": p["probing"], "error": p.get("error", "")}
+# ----------------------------------------------------------------- نوافذ ثانوية في عمليات مستقلة
+# الإشعار ونافذة "معلومات الملف" كانا نافذتي WebView2 داخل عملية البرنامج نفسها. إنشاؤهما وهدمهما من خيوط
+# أخرى يحتاج خيط الواجهة بينما ذلك الخيط ينتظر بايثون، فيتجمّد البرنامج كله ("لا يستجيب").
+# الآن كل نافذة ثانوية عملية مستقلة: إن علقت لا تمسّ النافذة الرئيسية، وتنتهي بـ os._exit بلا هدم نوافذ.
 
-    def category(self, cat):
-        if cat in dict(CATEGORY_LABELS):
-            self._p["category"] = cat
-            self._p["user_cat"] = True
-            self._p["folder"] = self._ui.mgr.category_folder(cat)
-        return self._p["folder"]
-
-    def browse(self, current=""):
-        w = self._ui.windows.get(self._p["id"])
-        if w is None:
-            return ""
-        import webview
-        res = w.create_file_dialog(webview.FOLDER_DIALOG, directory=current or self._p["folder"])
-        if res:
-            self._p["folder"] = res[0] if isinstance(res, (list, tuple)) else res
-            return self._p["folder"]
-        return ""
-
-    def done(self, action, name="", folder="", never=False):
-        if action not in ("start", "later", "cancel"):
-            return False
-        self._ui.mgr.resolve(self._p["id"], action, name, folder, bool(never))
-        self._ui.close(self._p["id"])
-        return True
+def spawn_self(*args):
+    """تشغيل PyDM نفسه بوضع خاص (--toast / --info)."""
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, *args]
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__), *args]
+    return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=NOWIN)
 
 
-class InfoDialogs:
-    """نافذة "معلومات الملف" قبل التحميل، مثل IDM: الرابط، الفئة، مكان الحفظ، الحجم."""
-
-    def __init__(self, mgr):
-        self.mgr = mgr
-        self.windows = {}
-        with open(resource("ui", "info.html"), encoding="utf-8") as f:
-            self.template = f.read()
-
-    def open(self, p):
-        """من أي خيط: النافذة تُنشأ في خيط النوافذ، فلا ينتظر خيط الإضافة أو الواجهة."""
-        GUI.call(self._open_safe, p)
-
-    def _open_safe(self, p):
+def kill_proc(proc):
+    if proc is not None and proc.poll() is None:
         try:
-            self._open(p)
-        except Exception:
-            log_error("info dialog")
-            if self.mgr.pending.pop(p["id"], None) is not None:     # تحميل مباشر بدل النافذة
-                self.mgr.add(p["url"], p["headers"], p["meta"])
-
-    def _open(self, p):
-        import webview
-        if p["id"] not in self.mgr.pending:
-            return
-        data = {"id": p["id"], "url": p["url"], "kind": p["kind"], "name": p["name"], "ext": p["ext"],
-                "total": p["total"], "category": p["category"], "folder": p["folder"],
-                "probing": p["probing"], "categories": CATEGORY_LABELS}
-        html = self.template.replace("/*__DATA__*/null", json.dumps(data, ensure_ascii=False))
-        trace(f"info dialog for {p['kind']}")
-        w = webview.create_window(INFO_TITLE, html=html, js_api=InfoApi(self, p), width=620, height=400,
-                                  resizable=False, on_top=True, background_color="#061233")
-        self.windows[p["id"]] = w
-        pid = p["id"]
-
-        def closed():
-            self.windows.pop(pid, None)
-            self.mgr.resolve(pid, "cancel")     # أُغلقت بزر ×: إلغاء (لا أثر إن حُسم الطلب قبل ذلك)
-
-        def shown():
-            for delay in (0, 0.4):
-                GUI.later(delay, bring_to_front, w, INFO_TITLE)
-
-        try:
-            w.events.shown += shown
-            w.events.closed += closed
+            proc.kill()
         except Exception:
             pass
 
-    def close(self, pid):
-        GUI.call(self._close, pid)
 
-    def _close(self, pid):
-        w = self.windows.pop(pid, None)
-        if w is not None:
-            wait_shown(w)
+class Notifier:
+    """إشعار أسفل يمين الشاشة (مثل IDM) في عملية مستقلة. إشعار واحد في كل مرة: الجديد يحل محل القديم."""
+
+    def __init__(self):
+        self.proc = None
+        self.lock = threading.Lock()
+        self.n = 0
+        self.ok = os.path.isfile(resource("ui", "toast.html"))
+
+    def show(self, event, row):
+        if not self.ok:
+            return
+        data = {"event": event, "name": row["name"], "path": row.get("path") or "",
+                "error": row.get("error") or "", "size": row.get("total") or 0,
+                "source": row.get("source") or ""}
+        with self.lock:
+            self.n += 1
+            path = os.path.join(APP_DIR, f"toast-{os.getpid()}-{self.n % 4}.json")
+            save_json(path, data)
+            kill_proc(self.proc)
             try:
-                w.destroy()
+                self.proc = spawn_self("--toast", path)
+                trace(f"toast {event} pid={self.proc.pid}")
             except Exception:
+                log_error("toast spawn")
+
+    def close(self):
+        with self.lock:
+            kill_proc(self.proc)
+            self.proc = None
+
+    destroy_now = close
+
+
+class InfoDialogs:
+    """نافذة "معلومات الملف" قبل التحميل (مثل IDM)، كل نافذة في عملية مستقلة.
+    تكتب قرار المستخدم في ملف، وننتظر انتهاء العملية في خيط جانبي ثم نكمل الطلب."""
+
+    def __init__(self, mgr):
+        self.mgr = mgr
+        self.procs = {}
+        if not os.path.isfile(resource("ui", "info.html")):
+            raise IOError("ui/info.html missing")
+
+    def open(self, p):
+        data = {"id": p["id"], "url": p["url"], "kind": p["kind"], "name": p["name"], "ext": p["ext"],
+                "total": p["total"], "category": p["category"], "folder": p["folder"],
+                "probing": p["kind"] == "file", "headers": p.get("headers") or {},
+                "categories": CATEGORY_LABELS,
+                "cat_folders": {c: self.mgr.category_folder(c) for c, _ in CATEGORY_LABELS}}
+        base = os.path.join(APP_DIR, f"info-{os.getpid()}-{p['id']}")
+        save_json(base + ".json", data)
+        try:
+            os.remove(base + ".result")
+        except OSError:
+            pass
+        proc = spawn_self("--info", base + ".json", base + ".result")
+        self.procs[p["id"]] = proc
+        trace(f"info dialog for {p['kind']} pid={proc.pid}")
+        threading.Thread(target=self._wait, args=(p, proc, base), daemon=True).start()
+
+    def _wait(self, p, proc, base):
+        t0 = time.time()
+        code = proc.wait()
+        self.procs.pop(p["id"], None)
+        res = load_json(base + ".result", None)
+        for ext in (".json", ".result"):
+            try:
+                os.remove(base + ext)
+            except OSError:
                 pass
+        if isinstance(res, dict):
+            self.mgr.resolve(p["id"], res.get("action", "cancel"), res.get("name", ""),
+                             res.get("folder", ""), bool(res.get("never")))
+        elif code not in (0, None) and time.time() - t0 < 60:
+            # النافذة لم تعمل أصلاً (لا WebView2 مثلاً): نحمّل مباشرة بدل خسارة الطلب
+            trace(f"info dialog failed code={code}: downloading directly")
+            if self.mgr.pending.pop(p["id"], None) is not None:
+                self.mgr.add(p["url"], p["headers"], p["meta"])
+        else:
+            self.mgr.resolve(p["id"], "cancel")          # أُغلقت بزر ×
+
+    def close(self, pid):
+        kill_proc(self.procs.pop(pid, None))
 
     def destroy_all(self):
-        for pid in list(self.windows):
-            w = self.windows.pop(pid, None)
+        for pid in list(self.procs):
+            self.close(pid)
+
+
+# ---- ما يجري داخل عملية الإشعار
+def run_toast(data_path):
+    import webview
+    data = load_json(data_path, {})
+    try:
+        os.remove(data_path)
+    except OSError:
+        pass
+    with open(resource("ui", "toast.html"), encoding="utf-8") as f:
+        html = f.read().replace("/*__DATA__*/null", json.dumps(data, ensure_ascii=False))
+
+    class ToastApi:
+        def act(self, action, path=""):
             try:
-                w and w.destroy()
+                if action == "open" and path:
+                    open_path(path)
+                elif action == "folder" and path:
+                    reveal_path(path)
+                elif action == "show":       # "عرض" / "التفاصيل": نافذة البرنامج الرئيسية
+                    urllib.request.urlopen(f"http://127.0.0.1:{PORT}/show", timeout=3).close()
             except Exception:
                 pass
+            os._exit(0)
+
+        def close(self):
+            os._exit(0)
+
+    x = y = None
+    try:
+        sc = webview.screens[0]
+        x, y = sc.width - TOAST_W - 16, sc.height - TOAST_H - 64
+    except Exception:
+        pass
+    w = webview.create_window(TOAST_TITLE, html=html, js_api=ToastApi(), width=TOAST_W, height=TOAST_H,
+                              x=x, y=y, resizable=False, frameless=True, on_top=True, focus=False,
+                              shadow=True, background_color="#03154A")
+
+    def shown():
+        for delay in (0, 0.3, 1.0):
+            t = threading.Timer(delay, force_topmost, args=(w,))
+            t.daemon = True
+            t.start()
+
+    w.events.shown += shown
+    life = threading.Timer(8 if data.get("event") == "start" else 15, os._exit, args=(0,))
+    life.daemon = True
+    life.start()
+    webview.start(gui="edgechromium" if sys.platform.startswith("win") else None,
+                  private_mode=False, storage_path=os.path.join(APP_DIR, "webview-toast"))
+    os._exit(0)
+
+
+# ---- ما يجري داخل عملية نافذة معلومات الملف
+def run_info(data_path, result_path):
+    import webview
+    p = load_json(data_path, {})
+    try:
+        os.remove(data_path)
+    except OSError:
+        pass
+    with open(resource("ui", "info.html"), encoding="utf-8") as f:
+        tpl = f.read()
+    view = {k: p.get(k) for k in ("id", "url", "kind", "name", "ext", "total", "category", "folder",
+                                  "probing", "categories")}
+    html = tpl.replace("/*__DATA__*/null", json.dumps(view, ensure_ascii=False))
+    state = {"user_cat": False, "error": ""}
+    win = {}
+
+    def probe():
+        try:
+            d = Download(p["url"], p["folder"], p.get("headers") or {}, 1)
+            d._probe()
+            p["total"] = d.total
+            if d.name and d.name != p["name"]:
+                p["name"] = d.name
+                cat = category_for_name(d.name)
+                if cat != p["category"] and not state["user_cat"]:
+                    p["category"], p["folder"] = cat, p["cat_folders"].get(cat, p["folder"])
+        except Exception as e:
+            state["error"] = str(e)[:120]
+        p["probing"] = False
+
+    if p.get("probing"):
+        threading.Thread(target=probe, daemon=True).start()
+
+    class InfoApi:
+        def get(self):
+            return {"name": p["name"], "ext": p["ext"], "total": p["total"], "category": p["category"],
+                    "folder": p["folder"], "probing": p["probing"], "error": state["error"]}
+
+        def category(self, cat):
+            if cat in p["cat_folders"]:
+                p["category"], p["folder"] = cat, p["cat_folders"][cat]
+                state["user_cat"] = True
+            return p["folder"]
+
+        def browse(self, current=""):
+            res = win["w"].create_file_dialog(webview.FOLDER_DIALOG, directory=current or p["folder"])
+            if res:
+                p["folder"] = res[0] if isinstance(res, (list, tuple)) else res
+                return p["folder"]
+            return ""
+
+        def done(self, action, name="", folder="", never=False):
+            if action not in ("start", "later", "cancel"):
+                return False
+            save_json(result_path, {"action": action, "name": name, "folder": folder, "never": bool(never)})
+            os._exit(0)
+
+    w = webview.create_window(INFO_TITLE, html=html, js_api=InfoApi(), width=620, height=400,
+                              resizable=False, on_top=True, background_color="#061233")
+    win["w"] = w
+
+    def shown():
+        for delay in (0, 0.4):
+            t = threading.Timer(delay, bring_to_front, args=(w, INFO_TITLE))
+            t.daemon = True
+            t.start()
+
+    w.events.shown += shown
+    webview.start(gui="edgechromium" if sys.platform.startswith("win") else None,
+                  private_mode=False, storage_path=os.path.join(APP_DIR, "webview-info"))
+    os._exit(0)
 
 
 def show_window():
@@ -2501,5 +2485,18 @@ def main():
         fatal("تعذّر فتح واجهة PyDM. تأكد من وجود Microsoft Edge WebView2.\nالتفاصيل في:\n" + LOG_FILE)
 
 
-if __name__ == "__main__":
+def entry():
+    args = sys.argv[1:]
+    try:
+        if len(args) >= 2 and args[0] == "--toast":
+            return run_toast(args[1])
+        if len(args) >= 3 and args[0] == "--info":
+            return run_info(args[1], args[2])
+    except Exception:
+        log_error(args[0])
+        os._exit(3)
     main()
+
+
+if __name__ == "__main__":
+    entry()

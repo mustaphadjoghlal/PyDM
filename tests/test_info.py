@@ -30,26 +30,27 @@ r = mgr.request(B + "direct.mp4", {"Referer": "x"}, {})
 p = ui.opened[-1]
 check("dialog opened, nothing downloading yet", r is None and len(mgr.items) == 1 and p["kind"] == "file" and p["name"] == "direct.mp4" and p["category"] == "video")
 check("suggested folder is the category folder", p["folder"] == os.path.join(mgr.cfg["folder"], "Video"))
-wait(lambda: not p["probing"]); check("probe fills the size", p["total"] == os.path.getsize("/home/claude/t/www/direct.mp4"), p)
-ia = pydm.InfoApi(ui, p)
-check("category change → folder", ia.category("doc") == os.path.join(mgr.cfg["folder"], "Documents") and ia.category("bogus") == os.path.join(mgr.cfg["folder"], "Documents"))
+check("size is probed by the dialog process, not the main program", p["probing"] and p["total"] == 0)
+def decide(p, action, name="", folder="", never=False):   # ما تكتبه نافذة معلومات الملف (عملية مستقلة)
+    return mgr.resolve(p["id"], action, name, folder, never)
+check("category folder for the dialog", mgr.category_folder("doc") == os.path.join(mgr.cfg["folder"], "Documents"))
 custom = os.path.join(home, "my folder")
-check("start with custom name + folder", ia.done("start", "مصطفى.mp4", custom) and ui.closed == [p["id"]] and p["id"] not in mgr.pending)
+decide(p, "start", "مصطفى.mp4", custom)
+check("start with custom name + folder", p["id"] not in mgr.pending)
 d = mgr.items[-1]; wait(lambda: d.status == "done")
 check("saved exactly there with that name", d.status == "done" and d.path == os.path.join(custom, "مصطفى.mp4") and os.path.isfile(d.path), d.path)
 # same name again → "مصطفى 1.mp4"
-mgr.request(B + "direct.mp4"); p = ui.opened[-1]; pydm.InfoApi(ui, p).done("start", "مصطفى.mp4", custom)
+mgr.request(B + "direct.mp4"); p = ui.opened[-1]; decide(p, "start", "مصطفى.mp4", custom)
 d = mgr.items[-1]; wait(lambda: d.status == "done")
 check("existing name → 'مصطفى 1.mp4'", os.path.basename(d.path) == "مصطفى 1.mp4", d.path)
 # later
-mgr.request(B + "song.mp3"); p = ui.opened[-1]; pydm.InfoApi(ui, p).done("later", "", "")
+mgr.request(B + "song.mp3"); p = ui.opened[-1]; decide(p, "later", "", "")
 d = mgr.items[-1]; time.sleep(0.5)
 check("download later → paused in the list, not started", d.status == "paused" and not d.in_queue and d.thread is None)
 api.resume(d.uid); wait(lambda: d.status == "done"); check("later item resumes fine", d.status == "done" and os.path.basename(os.path.dirname(d.path)) == "Music", d.path)
 # cancel
-n = len(mgr.items); mgr.request(B + "song.mp3"); p = ui.opened[-1]; pydm.InfoApi(ui, p).done("cancel")
+n = len(mgr.items); mgr.request(B + "song.mp3"); p = ui.opened[-1]; decide(p, "cancel")
 check("cancel → nothing added", len(mgr.items) == n and not mgr.pending)
-check("bad action rejected", pydm.InfoApi(ui, p).done("format") is False)
 # closing the window with × after deciding does nothing; before deciding = cancel
 mgr.request(B + "song.mp3"); p = ui.opened[-1]; mgr.resolve(p["id"], "cancel"); mgr.resolve(p["id"], "cancel")
 check("window closed with × → cancelled once", len(mgr.items) == n)
@@ -58,7 +59,7 @@ mgr.request("https://www.youtube.com/watch?v=x", None, {"kind": "ytdlp", "mode":
 p = ui.opened[-1]
 check("yt-dlp dialog: clean title + .mp4, no probing", p["name"] == "Jolene (Live)" and p["ext"] == ".mp4" and not p["probing"] and p["category"] == "video")
 pydm.find_ytdlp = lambda: None
-pydm.InfoApi(ui, p).done("later", "أغنيتي.mp4", custom); y = mgr.items[-1]
+decide(p, "later", "أغنيتي.mp4", custom); y = mgr.items[-1]
 check("yt-dlp custom name without extension, quality kept", isinstance(y, pydm.YtdlpDownload) and y.force_name == "أغنيتي" and y.quality == "720" and y.folder == custom and y.title == "أغنيتي")
 pydm.find_ytdlp = lambda: ["yt-dlp"]; pydm.find_ffmpeg = lambda: None; pydm.find_js_runtime = lambda: None
 a = y._command(); tpl = a[a.index("-o") + 1]
@@ -68,7 +69,7 @@ y._rm_part()
 k = len(ui.opened); mgr.request("https://www.youtube.com/watch?v=q", None, {"kind": "ytdlp", "subfolder": "PL", "prefix": "01 - "})
 check("playlist items skip the dialog", len(ui.opened) == k); mgr.items[-1].cancel()
 # never ask again
-mgr.request(B + "song.mp3"); p = ui.opened[-1]; pydm.InfoApi(ui, p).done("start", "", "", True)
+mgr.request(B + "song.mp3"); p = ui.opened[-1]; decide(p, "start", "", "", True)
 k = len(ui.opened); d = mgr.request(B + "song.mp3")
 check("'don't show again' → setting off and next download starts directly", mgr.cfg["ask"] is False and d is not None and len(ui.opened) == k and api.state()["settings"]["ask"] is False)
 check("setting can be turned back on", api.set_option("ask", True) and mgr.cfg["ask"] is True)

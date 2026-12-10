@@ -4,7 +4,7 @@ import pydm
 
 tmp = tempfile.mkdtemp()
 bin_dir = os.path.join(tmp, "bin"); os.makedirs(bin_dir)
-os.symlink("/home/claude/t/fake_ytdlp.py", os.path.join(bin_dir, "yt-dlp"))
+os.symlink(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_ytdlp.py"), os.path.join(bin_dir, "yt-dlp"))
 os.environ["PATH"] = bin_dir + os.pathsep + os.environ["PATH"]
 open(os.path.join(bin_dir, "deno"), "w").close(); os.chmod(os.path.join(bin_dir, "deno"), 0o755)
 os.environ["FAKE_LOG"] = os.path.join(tmp, "calls.log")

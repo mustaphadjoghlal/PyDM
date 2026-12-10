@@ -17,3 +17,33 @@ jobs:
       - name: Stress the UI and watch for "not responding"
         shell: pwsh
         run: ./tests/ci/hang_test.ps1
+
+  ytdlp-arabic:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Arabic title through a pipe, with and without --encoding utf-8
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile yt-dlp.exe
+          New-Item -ItemType Directory -Force srv | Out-Null
+          [IO.File]::WriteAllBytes("$PWD\srv\clip.mp4", [byte[]](1..200000 | ForEach-Object { 7 }))
+          $srv = Start-Process python -ArgumentList '-m','http.server','8765','--directory','srv' -PassThru
+          Start-Sleep 2
+          $py = @'
+          import subprocess, sys, os
+          out = os.path.join(os.getcwd(), "out")
+          for extra in ([], ["--encoding", "utf-8"]):
+              tpl = os.path.join(out, "x" + str(len(extra)), "عنوان الفيديو.%(ext)s")
+              cmd = [r".\yt-dlp.exe"] + extra + ["--no-colors", "--print", "after_move:PYDMFILE %(filepath)s", "-o", tpl, "http://127.0.0.1:8765/clip.mp4"]
+              r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              line = [l for l in r.stdout.decode("utf-8", "replace").splitlines() if l.startswith("PYDMFILE ")]
+              path = line[-1][9:].strip() if line else ""
+              print("extra=%s printed=%r exists=%s real_files=%r" % (extra, path, os.path.isfile(path), os.listdir(os.path.dirname(tpl)) if os.path.isdir(os.path.dirname(tpl)) else None))
+          '@
+          $py | Set-Content check.py -Encoding utf8NoBOM
+          python check.py
+          Stop-Process -Id $srv.Id -Force

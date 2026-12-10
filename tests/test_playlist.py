@@ -5,7 +5,7 @@ tmp = tempfile.mkdtemp(); home = tmp
 pydm.APP_DIR = os.path.join(home, ".pydm"); os.makedirs(pydm.APP_DIR)
 pydm.CONF_FILE = os.path.join(pydm.APP_DIR, "config.json"); pydm.LIST_FILE = os.path.join(pydm.APP_DIR, "downloads.json")
 bin_dir = os.path.join(tmp, "bin"); os.makedirs(bin_dir)
-os.symlink("/home/claude/t/fake_ytdlp.py", os.path.join(bin_dir, "yt-dlp"))
+os.symlink(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_ytdlp.py"), os.path.join(bin_dir, "yt-dlp"))
 os.environ["PATH"] = bin_dir + os.pathsep + os.environ["PATH"]; os.environ["FAKE_LOG"] = os.path.join(tmp, "calls.log"); os.environ["FAKE_DELAY"] = "0.03"
 pydm.update_ytdlp_once = lambda: None
 ok = True

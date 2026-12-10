@@ -32,4 +32,10 @@ if os.environ.get("FAKE_SRC"):
     import shutil; shutil.copy(os.environ["FAKE_SRC"], path)
 else:
     open(path, "wb").write(b"x" * total)
-print("PYDMFILE " + path, flush=True)
+shown = path
+if os.environ.get("FAKE_GARBLE") and "--encoding" not in args:
+    # مثل yt-dlp على ويندوز بلا --encoding utf-8: يحذف ما لا يكتبه ترميز النظام (الحروف العربية)
+    shown = path.encode("ascii", "ignore").decode()
+if os.environ.get("FAKE_GARBLE") == "always":
+    shown = path.encode("ascii", "ignore").decode()
+print("PYDMFILE " + shown, flush=True)
