@@ -36,11 +36,12 @@ function Start-App {
 function Send($url) {
   try { Invoke-WebRequest http://127.0.0.1:9614/add -Method Post -ContentType 'application/json' -Headers @{Origin='chrome-extension://ci'} -Body ("{""url"":""$url""}") -UseBasicParsing -TimeoutSec 3 | Out-Null } catch { Write-Host "send failed: $($_.Exception.Message)" }
 }
-$script:hangs = 0; $script:checks = 0
+$script:hangs = 0; $script:checks = 0; $script:toastTop = $false
 function Check-Main($phase) {
   $h = [HW]::Find("PyDM")
   if ($h -eq [IntPtr]::Zero) { Write-Host "[$phase] main window not found"; $script:hangs++; return }
   $script:checks++
+  if (-not $script:toastTop) { $script:toastTop = [bool]([HW]::Titles() | Where-Object { $_ -eq 'PyDM-Toast|topmost=True' }) }
   $ok = [HW]::Responds($h, 3000)
   if (-not $ok -or [HW]::IsHungAppWindow($h)) { $script:hangs++; Write-Host "[$phase] MAIN WINDOW NOT RESPONDING" }
 }
@@ -65,12 +66,13 @@ Set-Ask "true"
 $p = Start-App
 Stress "dialogs" 6
 Write-Host "visible PyDM windows: $([HW]::Titles() -join '; ')"
-$dialogs = ([HW]::Titles() | Where-Object { $_ -like 'PyDM - *' }).Count
+$dialogs = ([HW]::Titles() | Where-Object { $_ -like 'PyDM - *|topmost=True' }).Count
 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
 Get-Process PyDM -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-Process python -ErrorAction SilentlyContinue | Stop-Process -Force
 
 foreach ($f in 'startup.log','error.log') { if (Test-Path "$cfgDir\$f") { Write-Host "===== $f"; Get-Content "$cfgDir\$f" | Select-Object -Last 40 } }
-Write-Host "RESULT checks=$($script:checks) hangs=$($script:hangs) dialogs_open=$dialogs"
+Write-Host "RESULT checks=$($script:checks) hangs=$($script:hangs) dialogs_on_top=$dialogs toast_on_top=$($script:toastTop)"
 if ($script:hangs -gt 0) { throw "main window stopped responding $($script:hangs) times" }
-if ($dialogs -lt 1) { throw "no file-info dialog appeared" }
+if ($dialogs -lt 1) { throw "no file-info dialog appeared on top" }
+if (-not $script:toastTop) { throw "the notification never appeared on top" }
