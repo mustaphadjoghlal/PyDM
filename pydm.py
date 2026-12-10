@@ -2342,15 +2342,59 @@ def run_info(data_path, result_path):
     os._exit(0)
 
 
+def main_hwnd():
+    """نافذة البرنامج الرئيسية في هذه العملية (عنوانها "PyDM" تماماً)."""
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    found = []
+    me = os.getpid()
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(h, _):
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if pid.value == me:
+            buf = ctypes.create_unicode_buffer(64)
+            u32.GetWindowTextW(h, buf, 64)
+            if buf.value == "PyDM":
+                found.append(h)
+                return False
+        return True
+
+    u32.EnumWindows(proc(cb), 0)
+    return found[0] if found else 0
+
+
 def show_window():
+    """إظهار النافذة الرئيسية (من الإشعار أو من تشغيل ثانٍ للبرنامج).
+    على ويندوز نستعمل دوال النظام غير المتزامنة مباشرة: استدعاء دوال pywebview من خيط جانبي
+    ينتظر خيط الواجهة، وهذا ما كان يجمّد البرنامج عند الضغط على "التفاصيل"."""
+    trace("show window")
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            u32 = ctypes.windll.user32
+            h = main_hwnd()
+            if h:
+                if u32.IsIconic(h):
+                    u32.ShowWindowAsync(h, 9)                       # SW_RESTORE
+                else:
+                    u32.ShowWindowAsync(h, 5)                       # SW_SHOW
+                flags = 0x1 | 0x2 | 0x40 | 0x4000                   # NOSIZE|NOMOVE|SHOWWINDOW|ASYNC
+                u32.SetWindowPos(h, -1, 0, 0, 0, 0, flags)          # فوق الجميع لحظة...
+                u32.SetWindowPos(h, -2, 0, 0, 0, 0, flags)          # ...ثم عادية
+                u32.SetForegroundWindow(h)
+            return
+        except Exception:
+            log_error("show window")
+            return
     w = UI["window"]
     if w is None:
         return
     try:
         w.restore()
         w.show()
-        w.on_top = True
-        w.on_top = False
     except Exception:
         pass
 
